@@ -1,0 +1,37 @@
+{
+  "name": "glc-mvp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.21.0 <25"
+  },
+  "scripts": {
+    "test": "bash run-tests.sh",
+    "build:contracts": "node candidate-release.mjs --build",
+    "terminal": "node terminal-cli.mjs",
+    "serve": "node candidate-server.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@ton/core": "0.63.1",
+    "@tonconnect/ui-react": "5.0.3",
+    "buffer": "6.0.3",
+    "lucide-react": "1.73.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@ton-community/func-js": "0.11.0",
+    "@ton/crypto": "3.3.0",
+    "@ton/sandbox": "0.45.0",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "playwright": "1.65.1",
+    "prettier": "3.10.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.8"
+  }
+}

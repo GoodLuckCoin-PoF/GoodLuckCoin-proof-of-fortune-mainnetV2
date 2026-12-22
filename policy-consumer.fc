@@ -1,0 +1,95 @@
+;; Sandbox integration harness: immutable governance source, versioned round snapshots.
+;; Not the full Vault; no assets or mainnet deployment allowed.
+;; GLCIP candidate. Canonical wallet derivation must be validated against actual master before deployment.
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+slice begin_parse(cell c) asm "CTOS";
+builder begin_cell() asm "NEWC";
+cell end_cell(builder b) asm "ENDC";
+(slice,int) ld(slice s,int n) asm( -> 1 0) "LDUX";
+(slice,slice) addr(slice s) asm( -> 1 0) "LDMSGADDR";
+(slice,cell) ld_dict(slice s) asm( -> 1 0) "LDDICT";
+builder st(builder b,int n,int len) asm(n b len) "STUX";
+builder ss(builder b,slice s) asm(b s) "STSLICER";
+builder sd(builder b,cell c) asm(c b) "STDICT";
+int bits(slice s) asm "SBITS";
+int refs(slice s) asm "SREFS";
+int eq(slice a,slice b) asm "SDEQ";
+(int,int) parse_addr(slice s) asm "REWRITESTDADDR";
+int now() asm "NOW";
+(cell,int) lookup(cell d,int len,int key) asm(key d len) "DICTUGETREF" "NULLSWAPIFNOT";
+cell put(cell d,int len,int key,cell v) asm(v key d len) "DICTUSETREF";
+int abs(int x) asm "ABS";
+forall X -> X null() asm "PUSHNULL";
+(slice,int) coins(slice s) asm( -> 1 0) "LDGRAMS";
+(slice,cell) lr(slice s) asm( -> 1 0) "LDREF";
+builder sc(builder b,int n) asm(b n) "STGRAMS";
+builder sr(builder b,cell c) asm(c b) "STREF";
+int cell_hash(cell c) asm "HASHCU";
+slice my_address() asm "MYADDR";
+() send_raw(cell msg,int mode) impure asm "SENDRAWMSG";
+const int U = 1000000000;
+const int WEEK = 604800;
+const int MAX_AMOUNT  =  (1 << 120) - 1;
+;; id: initial,min,max,percent,max absolute step,cooldown seconds
+(int,int,int,int,int,int) policy(int p) {
+ if (p == 1) { return (200000000,1000000,1000 * U,25,0,WEEK); }
+ if (p == 2) { return (7 * U,1000000,1000 * U,25,0,2592000); }
+ if (p == 3) { return (10000000,1000000,U,25,0,2592000); }
+ if (p == 4) { return (10 * U,10 * U,1000000 * U,25,0,2592000); }
+ if (p == 5) { return (10 * U,U,100 * U,20,0,2592000); }
+ if (p == 6) { return (5000 * U,1000 * U,50000 * U,20,0,2592000); }
+ if ((p >= 7) & (p <= 9)) { return (300,180,900,25,60,2592000); }
+ if (p == 11) { return (U,U,100 * U,20,0,2592000); }
+ ;; 100% terminal pool share is immutable; id 10 intentionally unavailable.
+ throw(200); return (0,0,0,0,0,0);
+}
+(int,int,int) parameter(cell ps,int p) {
+ (int initial,int lo,int hi,int pct,int step,int delay)  =  policy(p);
+ (cell c,int ok)  =  lookup(ps,8,p);
+ if (~ ok) { return (initial,0,0); }
+ slice s  =  begin_parse(c); return (s~ld(120),s~ld(32),s~ld(32));
+}
+
+(slice,int,cell,int,int,cell,cell) read_state() {
+ slice s = begin_parse(get_data()); slice gov = s~addr(); int epoch = s~ld(32);
+ cell current = s~ld_dict(); int id = s~ld(32); int finish = s~ld(32);
+ cell active = s~ld_dict(); cell history = s~ld_dict();
+ return (gov,epoch,current,id,finish,active,history);
+}
+() save_state(slice gov,int epoch,cell current,int id,int finish,cell active,cell history) impure {
+ set_data(begin_cell().ss(gov).st(epoch,32).sd(current).st(id,32).st(finish,32).sd(active).sd(history).end_cell());
+}
+() recv_internal(int value,cell full,slice body) impure {
+ if (bits(body) < 32) { return (); }
+ slice h = begin_parse(full); int flags = h~ld(4); if (flags & 1) { return (); }
+ slice caller = h~addr(); int op = body~ld(32);
+ (slice gov,int epoch,cell current,int id,int finish,cell active,cell history) = read_state();
+ if (op == 0x47495007) {
+  throw_unless(301,eq(caller,gov));
+  int next = body~ld(32); cell proposed = body~ld_dict();
+  throw_unless(302,(bits(body) == 0) & (refs(body) == 0) & (next >= epoch));
+  ;; The same revision must have the same dictionary. Late messages cannot roll it back.
+  if (next == epoch) { return (); }
+  epoch = next; current = proposed;
+ } elseif (op == 0x47495008) {
+  ;; This harness models a permissionless opening with compare-and-set epoch.
+  int expected = body~ld(32);
+  throw_unless(303,(expected == epoch) & (now() >= finish) & (bits(body) == 0) & (refs(body) == 0));
+  (int registration,int v1,int t1) = parameter(current,7);
+  (int vrf,int v2,int t2) = parameter(current,8);
+  (int signing,int v3,int t3) = parameter(current,9);
+  id += 1; finish = now() + registration + vrf + signing; active = current;
+  history = put(history,32,id,begin_cell().st(epoch,32).st(now(),32).st(finish,32).sd(active).end_cell());
+ } else { throw(304); }
+ save_state(gov,epoch,current,id,finish,active,history);
+}
+(int,int,int) get_status() method_id {
+ (slice gov,int epoch,cell current,int id,int finish,cell active,cell history) = read_state(); return (epoch,id,finish);
+}
+(int,int,int,int) get_snapshot(int id,int p) method_id {
+ (slice gov,int epoch,cell current,int r,int finish,cell active,cell history) = read_state();
+ (cell c,int ok) = lookup(history,32,id); throw_unless(305,ok);
+ slice s = begin_parse(c); int version = s~ld(32); int start = s~ld(32); int end = s~ld(32);
+ (int v,int ver,int last) = parameter(s~ld_dict(),p); return (version,start,end,v);
+}

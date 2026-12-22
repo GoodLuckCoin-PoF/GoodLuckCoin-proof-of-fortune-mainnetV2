@@ -1,0 +1,1 @@
+Source staging release: 58 tests passed, including centralized Telegram tests. Public terminal package omits centralized Telegram service and its tests. Public release verification: 50/50 JS tests, production build and RU/EN SSR passed. No secrets included.

@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist-miniapp/
+mainnet-identity.json
+candidate.json
+mainnet-observed*.json
+*.pem
+*.key
+*mnemonic*
+*rpc-key*
+*terminal-identity*
+*.log
+__pycache__/
+*.tar.gz
+*.zip

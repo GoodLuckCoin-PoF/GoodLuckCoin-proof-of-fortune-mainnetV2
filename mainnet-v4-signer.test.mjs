@@ -1,0 +1,35 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {Address,beginCell,internal,loadMessageRelaxed} from '@ton/core';
+import {keyPairFromSeed,signVerify} from '@ton/crypto';
+import {signV4Transfer,WALLET_ID,checkWallet} from './mainnet-v4-signer.mjs';
+test('exact V4R2 signed body, one bounceable internal message, no plugin or drain mode',()=>{
+ const keys=keyPairFromSeed(Buffer.alloc(32,7));
+ const to=Address.parseRaw('0:'+'12'.repeat(32)),msg=internal({to,value:200000000n,bounce:true,body:beginCell().storeUint(2,32).endCell()});
+ const args={seqno:1,secretKey:keys.secretKey,timeout:1800000045,messages:[msg],sendMode:1};
+ const signed=signV4Transfer(args),s=signed.beginParse(),signature=s.loadBuffer(64);
+ const body=beginCell().storeSlice(s).endCell();assert(signVerify(body.hash(),signature,keys.publicKey));
+ const st=body.beginParse();assert.equal(st.loadUint(32),WALLET_ID);assert.equal(st.loadUint(32),args.timeout);assert.equal(st.loadUint(32),1);assert.equal(st.loadUint(8),0);assert.equal(st.loadUint(8),1);
+ const decoded=loadMessageRelaxed(st.loadRef().beginParse());assert(decoded.info.dest.equals(to));assert.equal(decoded.info.value.coins,200000000n);assert.equal(decoded.info.bounce,true);assert(decoded.body.equals(msg.body));st.endParse();
+ for(const bad of [{seqno:0},{sendMode:128},{messages:[msg,msg]},{messages:[]}])assert.throws(()=>signV4Transfer({...args,...bad}));
+ assert.throws(()=>checkWallet({state:'active',code:beginCell().endCell(),data:beginCell().endCell()},to,keys.publicKey,1),/canonical V4R2/);
+});
+test('canonical V4R2 contract executes the signed message and rejects replay',async()=>{
+ const {Cell,contractAddress,external}=await import('@ton/core');
+ const {Blockchain,createShardAccount}=await import('@ton/sandbox');
+ const {readFileSync}=await import('node:fs');
+ const code=Cell.fromBase64(readFileSync(new URL('./mainnet-v4-code.b64',import.meta.url),'utf8').trim());
+ const b=await Blockchain.create();b.now=1800000000;
+ const keys=keyPairFromSeed(Buffer.alloc(32,9));
+ const data=n=>beginCell().storeUint(n,32).storeUint(WALLET_ID,32).storeBuffer(keys.publicKey).storeBit(0).endCell();
+ const address=contractAddress(0,{code,data:data(0)});
+ await b.setShardAccount(address,createShardAccount({address,code,data:data(1),balance:1000000000n}));
+ const receiver=await b.treasury('receiver');
+ checkWallet({state:'active',code,data:data(1)},address,keys.publicKey,1);
+ const msg=internal({to:receiver.address,value:200000000n,bounce:true});
+ const body=signV4Transfer({seqno:1,secretKey:keys.secretKey,timeout:b.now+60,messages:[msg]});
+ const result=await b.sendMessage(external({to:address,body}));
+ assert(result.transactions.some(t=>t.inMessage?.info.type==='internal'&&t.inMessage.info.dest.equals(receiver.address)&&t.inMessage.info.value.coins===200000000n));
+ assert.equal((await b.getContract(address)).accountState.state.data.beginParse().loadUint(32),2);
+ await assert.rejects(b.sendMessage(external({to:address,body})));
+});

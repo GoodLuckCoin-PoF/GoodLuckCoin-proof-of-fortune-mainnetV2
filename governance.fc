@@ -1,0 +1,246 @@
+;; GLCIP candidate. Canonical wallet derivation must be validated against actual master before deployment.
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+slice begin_parse(cell c) asm "CTOS";
+builder begin_cell() asm "NEWC";
+cell end_cell(builder b) asm "ENDC";
+(slice,int) ld(slice s,int n) asm( -> 1 0) "LDUX";
+(slice,slice) addr(slice s) asm( -> 1 0) "LDMSGADDR";
+(slice,cell) ld_dict(slice s) asm( -> 1 0) "LDDICT";
+builder st(builder b,int n,int len) asm(n b len) "STUX";
+builder ss(builder b,slice s) asm(b s) "STSLICER";
+builder sd(builder b,cell c) asm(c b) "STDICT";
+int bits(slice s) asm "SBITS";
+int refs(slice s) asm "SREFS";
+int eq(slice a,slice b) asm "SDEQ";
+(int,int) parse_addr(slice s) asm "REWRITESTDADDR";
+int now() asm "NOW";
+(cell,int) lookup(cell d,int len,int key) asm(key d len) "DICTUGETREF" "NULLSWAPIFNOT";
+cell put(cell d,int len,int key,cell v) asm(v key d len) "DICTUSETREF";
+int abs(int x) asm "ABS";
+forall X -> X null() asm "PUSHNULL";
+const int U  =  1000000000;
+const int WEEK  =  604800;
+const int DELAY  =  172800;
+(slice,int) coins(slice s) asm( -> 1 0) "LDGRAMS";
+(slice,cell) lr(slice s) asm( -> 1 0) "LDREF";
+builder sc(builder b,int n) asm(b n) "STGRAMS";
+builder sr(builder b,cell c) asm(c b) "STREF";
+int cell_hash(cell c) asm "HASHCU";
+slice my_address() asm "MYADDR";
+() send_raw(cell msg,int mode) impure asm "SENDRAWMSG";
+slice std(int k) { return begin_parse(begin_cell().st(4,3).st(0,8).st(k,256).end_cell()); }
+() send(slice target,int amount,cell body) impure {
+ send_raw(begin_cell().st(24,6).ss(target).sc(amount).st(0,106).st(1,1).sr(body).end_cell(),1);
+}
+;; Mainnet GLC standard StateInit, wallet data contains code ref.
+slice wallet_of(slice owner,slice master,cell code) {
+ (int wc,int key) = parse_addr(owner);
+ throw_unless(205,wc == 0);
+ cell data = begin_cell().sc(0).ss(owner).ss(master).sr(code).end_cell();
+ int hash = cell_hash(begin_cell().st(0,1).st(0,1).st(1,1).sr(code).st(1,1).sr(data).st(0,1).end_cell());
+ return std(hash);
+}
+global int serial;
+global int fee_reserve;
+global int epoch;
+global cell pending;
+global cell wallet_code;
+global slice master;
+global int rule;
+() load_extra(slice s) impure {
+ slice t = begin_parse(s~lr()); serial = t~ld(64); fee_reserve = t~ld(120); epoch = t~ld(32);
+ rule = t~ld(2); master = t~addr(); wallet_code = t~lr(); pending = t~ld_dict();
+}
+cell extra() {
+ return begin_cell().st(serial,64).st(fee_reserve,120).st(epoch,32).st(rule,2).ss(master).sr(wallet_code).sd(pending).end_cell();
+}
+const int MAX_AMOUNT  =  (1 << 120) - 1;
+;; id: initial,min,max,percent,max absolute step,cooldown seconds
+(int,int,int,int,int,int) policy(int p) {
+ if (p == 1) { return (200000000,1000000,1000 * U,25,0,WEEK); }
+ if (p == 2) { return (7 * U,1000000,1000 * U,25,0,2592000); }
+ if (p == 3) { return (10000000,1000000,U,25,0,2592000); }
+ if (p == 4) { return (10 * U,10 * U,1000000 * U,25,0,2592000); }
+ if (p == 5) { return (10 * U,U,100 * U,20,0,2592000); }
+ if (p == 6) { return (5000 * U,1000 * U,50000 * U,20,0,2592000); }
+ if ((p >= 7) & (p <= 9)) { return (300,180,900,25,60,2592000); }
+ if (p == 11) { return (U,U,100 * U,20,0,2592000); }
+ ;; 100% terminal pool share is immutable; id 10 intentionally unavailable.
+ throw(200); return (0,0,0,0,0,0);
+}
+(int,int,int) parameter(cell ps,int p) {
+ (int initial,int lo,int hi,int pct,int step,int delay)  =  policy(p);
+ (cell c,int ok)  =  lookup(ps,8,p);
+ if (~ ok) { return (initial,0,0); }
+ slice s  =  begin_parse(c); return (s~ld(120),s~ld(32),s~ld(32));
+}
+() check_change(int p,int old,int next,int last) impure {
+ (int initial,int lo,int hi,int pct,int step,int delay)  =  policy(p);
+ throw_unless(201,(next >= lo) & (next <= hi) & (next != old));
+ throw_unless(202,abs(next - old) * 100 <= old * pct);
+ if (step > 0) { throw_unless(202,abs(next - old) <= step); }
+ ;; Durations use integer seconds; exact inequalities round allowed changes down.
+ if (last > 0) { throw_unless(203,now() >= last + delay); }
+}
+(int,slice,cell,cell,cell,cell) state() impure {
+ slice s  =  begin_parse(get_data()); int seq = s~ld(32); slice adapter = s~addr();
+ cell ps = s~ld_dict(); cell proposals = s~ld_dict(); cell votes = s~ld_dict();
+ slice nested = begin_parse(s~lr()); cell balances = nested~ld_dict(); load_extra(nested);
+ return (seq,adapter,ps,proposals,votes,balances);
+}
+() save(int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances) impure {
+ set_data(begin_cell().st(seq,32).ss(adapter).sd(ps).sd(proposals).sd(votes).sr(begin_cell().sd(balances).sr(extra()).end_cell()).end_cell());
+}
+(int,int,int,int,int,int,int,int,int,slice) proposal(cell d,int id) {
+ (cell c,int ok)  =  lookup(d,32,id); throw_unless(204,ok);
+ slice s  =  begin_parse(c);
+ return (s~ld(8),s~ld(120),s~ld(120),s~ld(32),s~ld(32),s~ld(120),s~ld(120),s~ld(32),s~ld(2),s~addr());
+}
+cell pack(int p,int old,int next,int ver,int end,int yes,int no,int count,int status,slice owner) {
+ return begin_cell().st(p,8).st(old,120).st(next,120).st(ver,32).st(end,32).st(yes,120).st(no,120).st(count,32).st(status,2).ss(owner).end_cell();
+}
+int passed(int yes,int no,int count) {
+ ;; Both alternatives are explicit immutable experiment modes; no legacy quorum.
+ if (rule == 1) { return yes > no; }
+ if (rule == 2) { return (yes > 0) & (yes * 3 >= (yes + no) * 2); }
+ return 0;
+}
+int owner_key(slice owner) {
+ (int wc,int key)  =  parse_addr(owner); throw_unless(205,wc == 0); return key;
+}
+int credit(cell balances,int key) {
+ (cell c,int ok)  =  lookup(balances,256,key);
+ if (~ ok) { return 0; }
+ slice s  =  begin_parse(c); return s~ld(120);
+}
+cell set_credit(cell balances,int key,int amount) {
+ throw_unless(216,(amount >= 0) & (amount <= MAX_AMOUNT));
+ return put(balances,256,key,begin_cell().st(amount,120).end_cell());
+}
+() recv_internal(int value,cell full,slice body) impure {
+ slice header  =  begin_parse(full); int flags  =  header~ld(4);
+ if (bits(body) < 32) { return (); }
+ slice caller  =  header~addr(); int op  =  body~ld(32);
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances)  =  state();
+ slice custody = wallet_of(my_address(),master,wallet_code);
+ if (flags & 1) {
+  ;; Only a direct bounce from the custody wallet proves request rejection.
+  if ((op != 0xffffffff) | (bits(body) < 96) | (~ eq(caller,custody))) { return (); }
+  int bounced_op = body~ld(32); int q = body~ld(64);
+  if (bounced_op != 0x0f8a7ea5) { return (); }
+  (cell c,int found) = lookup(pending,64,q); if (~ found) { return (); }
+  slice z = begin_parse(c); int k = z~ld(256); int amount = z~ld(120); int status = z~ld(2);
+  if (status != 0) { return (); }
+  balances = set_credit(balances,k,credit(balances,k) + amount);
+  pending = put(pending,64,q,begin_cell().st(k,256).st(amount,120).st(2,2).end_cell());
+ } elseif (op == 0x7362d09c) {
+  throw_unless(206,eq(caller,custody));
+  int q = body~ld(64); int amount = body~coins(); int key = owner_key(body~addr());
+  throw_unless(209,amount > 0);
+  balances = set_credit(balances,key,credit(balances,key) + amount);
+ } elseif (op == 0x47495005) {
+  int k = owner_key(caller); int amount = body~ld(120);
+  throw_unless(207,(bits(body) == 0) & (refs(body) == 0));
+  throw_unless(209,(amount > 0) & (value >= 200000000));
+  balances = set_credit(balances,k,credit(balances,k) - amount);
+  serial += 1;
+  pending = put(pending,64,serial,begin_cell().st(k,256).st(amount,120).st(0,2).end_cell());
+  ;; Response destination is GLCIP. Confirmation is only accepted from exact recipient wallet.
+  send(custody,150000000,begin_cell().st(0x0f8a7ea5,32).st(serial,64).sc(amount).ss(caller).ss(my_address()).st(0,1).sc(10000000).st(0,1).end_cell());
+ } elseif (op == 0xd53276db) {
+  ;; TEP-74 excess alone is not proof of the exact transfer: an unrelated sender
+  ;; could choose the same query ID and response address. Never unlock on excess.
+  return ();
+ } elseif (op == 0x47495006) {
+  ;; Anyone can request a versioned snapshot for a consumer contract.
+  slice target = body~addr(); throw_unless(207,(bits(body) == 0) & (refs(body) == 0));
+  throw_unless(209,value >= 100000000);
+  send(target,50000000,begin_cell().st(0x47495007,32).st(epoch,32).sd(ps).end_cell());
+ } elseif (op == 0x47495001) {
+  slice owner  =  caller; int key  =  owner_key(owner);
+  int p  =  body~ld(8); int next  =  body~ld(120); int fee  =  body~ld(120);
+  throw_unless(207,(bits(body) == 0) & (refs(body) == 0));
+  (int current,int ver,int last)  =  parameter(ps,p);
+  (int required,int fee_ver,int fee_last)  =  parameter(ps,11);
+  throw_unless(208,fee == required);
+  check_change(p,current,next,last);
+  balances  =  set_credit(balances,key,credit(balances,key) - fee);
+  fee_reserve += fee; throw_unless(216,fee_reserve <= MAX_AMOUNT);
+  seq += 1;
+  proposals  =  put(proposals,32,seq,pack(p,current,next,ver,now() + WEEK,0,0,0,0,owner));
+ } elseif (op == 0x47495002) {
+  int id  =  body~ld(32); slice owner  =  caller; int key  =  owner_key(owner);
+  int yes_vote  =  body~ld(1); int amount  =  body~ld(120);
+  throw_unless(207,(bits(body) == 0) & (refs(body) == 0));
+  (int p,int old,int next,int ver,int end,int yes,int no,int count,int status,slice proposer)  =  proposal(proposals,id);
+  throw_unless(209,(now() < end) & (status == 0) & (amount > 0));
+  (cell vd,int has_votes)  =  lookup(votes,32,id);
+  (cell existing,int found)  =  lookup(vd,256,key); throw_unless(210,~ found);
+  throw_unless(211,yes + no + amount <= MAX_AMOUNT);
+  balances  =  set_credit(balances,key,credit(balances,key) - amount);
+  if (yes_vote) { yes += amount; } else { no += amount; }
+  vd  =  put(vd,256,key,begin_cell().st(amount,120).st(yes_vote,1).st(0,1).end_cell());
+  votes  =  put(votes,32,id,vd);
+  proposals  =  put(proposals,32,id,pack(p,old,next,ver,end,yes,no,count + 1,status,proposer));
+ } elseif (op == 0x47495003) {
+  ;; Anyone may execute; no administrator key. No execution before timelock.
+  int id  =  body~ld(32); int propagate = bits(body) > 0; slice target = my_address(); if (propagate) { target = body~addr(); throw_unless(209,value >= 100000000); } throw_unless(207,(bits(body) == 0) & (refs(body) == 0));
+  (int p,int old,int next,int ver,int end,int yes,int no,int count,int status,slice proposer)  =  proposal(proposals,id);
+  throw_unless(212,(now() >= end + DELAY) & (status == 0));
+  throw_unless(213,passed(yes,no,count));
+  (int current,int current_ver,int last)  =  parameter(ps,p);
+  throw_unless(214,(current_ver == ver) & (current == old));
+  check_change(p,current,next,last);
+  epoch += 1;
+  ps  =  put(ps,8,p,begin_cell().st(next,120).st(ver + 1,32).st(now(),32).end_cell());
+  proposals  =  put(proposals,32,id,pack(p,old,next,ver,end,yes,no,count,1,proposer));
+  if (propagate) { send(target,50000000,begin_cell().st(0x47495007,32).st(epoch,32).sd(ps).end_cell()); }
+ } elseif (op == 0x47495004) {
+  ;; Release to the same holder's synthetic balance, regardless of outcome.
+  int id  =  body~ld(32); throw_unless(207,(bits(body) == 0) & (refs(body) == 0));
+  int key  =  owner_key(caller);
+  (int p,int old,int next,int ver,int end,int yes,int no,int count,int status,slice proposer)  =  proposal(proposals,id);
+  throw_unless(212,now() >= end + DELAY);
+  (cell vd,int has_votes)  =  lookup(votes,32,id);
+  (cell v,int found)  =  lookup(vd,256,key); throw_unless(217,found);
+  slice sv  =  begin_parse(v); int amount  =  sv~ld(120); int choice  =  sv~ld(1); int released  =  sv~ld(1);
+  throw_unless(218,released == 0);
+  balances  =  set_credit(balances,key,credit(balances,key) + amount);
+  vd  =  put(vd,256,key,begin_cell().st(amount,120).st(choice,1).st(1,1).end_cell());
+  votes  =  put(votes,32,id,vd);
+ } else { throw(215); }
+ save(seq,adapter,ps,proposals,votes,balances);
+}
+(int,int,int) get_parameter(int p) method_id {
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances)  =  state(); return parameter(ps,p);
+}
+(int,int,int,int,int,int) get_policy(int p) method_id { return policy(p); }
+(int,int,int,int,int,int,int,int,int,slice) get_proposal(int id) method_id {
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances)  =  state(); return proposal(proposals,id);
+}
+(int,int,int,int) get_vote(int id,slice owner) method_id {
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances)  =  state();
+ (int p,int old,int next,int ver,int end,int yes,int no,int count,int status,slice proposer)  =  proposal(proposals,id);
+ (cell vd,int has_votes)  =  lookup(votes,32,id);
+ (cell c,int ok)  =  lookup(vd,256,owner_key(owner));
+ if (~ ok) { return (0,0,end + DELAY,0); }
+ slice s  =  begin_parse(c); return (s~ld(120),s~ld(1),end + DELAY,s~ld(1));
+}
+int get_proposal_count() method_id {
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances)  =  state(); return seq;
+}
+
+int get_credit(slice owner) method_id {
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances)  =  state(); return credit(balances,owner_key(owner));
+}
+
+(slice,slice,int,int,int) get_custody() method_id {
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances) = state();
+ return (master,wallet_of(my_address(),master,wallet_code),fee_reserve,serial,rule);
+}
+(int,int,int) get_pending(int q) method_id {
+ (int seq,slice adapter,cell ps,cell proposals,cell votes,cell balances) = state();
+ (cell c,int found) = lookup(pending,64,q); throw_unless(204,found);
+ slice z = begin_parse(c); return (z~ld(256),z~ld(120),z~ld(2));
+}

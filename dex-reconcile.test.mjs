@@ -1,0 +1,12 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {Address,beginCell} from '@ton/core';
+import {reconcileTraces,validateRequest} from './dex-reconcile.mjs';
+const owner='0:'+'1'.repeat(64),router='0:05a5e18525003d2aa882c5767c27897ffef4980311528ab48ebcf1e7e92497e3',pool='0:66eb819fb7c4f47570ed64b8abb3c6e95bde27a175672ce88ad5d07024088b97',dest='0:'+'2'.repeat(64),h='a'.repeat(64);
+const now=Math.floor(Date.now()/1000),j={type:'dex-swap',direction:'GLC-TON',pool,queryId:'987654321',offer:'50000000',validUntil:now+60};
+const b=beginCell().storeUint(0x0f8a7ea5,32).storeUint(987654321n,64).storeCoins(50000000n).storeAddress(Address.parse(router)).endCell();
+function fixture(){return {trace_id:h,transactions:{[h]:{hash:h,account:owner,now,out_msgs:[{destination:dest,message_content:{body:b.toBoc().toString('base64'),hash:b.hash().toString('base64')}}]},pool:{account:pool}},is_incomplete:false,trace_info:{trace_state:'complete',pending_messages:0},actions:[{type:'jetton_swap',success:true}]}}
+test('old journal exact query id, amount, router and completed trace',()=>{validateRequest(j);assert.deepEqual(reconcileTraces([fixture()],owner,j),{status:'confirmed',transaction:h});assert.equal(reconcileTraces([fixture()],owner,{...j,queryId:'42'}).status,'pending');assert.equal(reconcileTraces([fixture()],dest,j).status,'pending')});
+test('new exact body hash and destination, both swap directions',()=>{const n={...j,direction:'TON-GLC',messages:[{destination:dest,bodyHash:b.hash().toString('hex')}]};assert.equal(reconcileTraces([fixture()],owner,n).status,'confirmed');assert.equal(reconcileTraces([fixture()],owner,{...n,messages:[{...n.messages[0],destination:owner}]}).status,'pending')});
+test('pending, failed, unclassified or duplicate trace never reported as success',()=>{const t=fixture();t.trace_info.pending_messages=1;assert.equal(reconcileTraces([t],owner,j).status,'pending');t.trace_info.pending_messages=0;t.actions[0].success=false;assert.equal(reconcileTraces([t],owner,j).status,'failed');t.actions=[];assert.equal(reconcileTraces([t],owner,j).status,'completed');assert.equal(reconcileTraces([t,t],owner,j).status,'pending')});
+test('partial liquidity remains pending',()=>{const t=fixture();t.transactions[h].out_msgs.push(t.transactions[h].out_msgs[0]);const n={...j,type:'dex-create',messages:[{destination:dest,bodyHash:b.hash().toString('hex')},{destination:dest,bodyHash:b.hash().toString('hex')}]};assert.equal(reconcileTraces([t],owner,n).status,'pending')});

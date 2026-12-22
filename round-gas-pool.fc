@@ -1,0 +1,136 @@
+;; Canonical participant - funded registry balance; no externally chosen payment address.
+;; status 0 open, 1 finalized, 2 refunds frozen, 3 all refunds sent.
+(int,int,int,int,int,int,int,cell) pool_state() {
+ throw_unless (101,has_pool());
+ slice s = begin_parse(code_bundle()); s~ld(32); s~load_ref(); slice p = begin_parse(s~load_ref());
+ int pub = p~ld(256); int nonce = p~ld(32); throw_unless(101,(pub == 0) & (nonce == 0)); int status = p~ld(2); int total = p~ld(64); int gross = p~ld(64); int refund = p~ld(64); int due = p~ld(64); cell todo = p~load_dict();
+ return (pub,nonce,status,total,gross,refund,due,todo);
+}
+() pool_save(int pub,int nonce,int status,int total,int gross,int refund,int due,cell todo) impure {
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ cell p = begin_cell().st(pub,256).st(nonce,32).st(status,2).st(total,64).st(gross,64).st(refund,64).st(due,64).store_dict(todo).end_cell();
+ cell bundle = begin_cell().st(0x474c5036,32).store_ref(code).store_ref(p).store_ref(pool_policy()).end_cell();
+ set_data(begin_cell().st(id,32).st(starts,32).st(ends,32).st(count,16).st(vc,16).st(phase,8).st(cp,32).st(root,256).store_dict(members).store_dict(verified).store_ref(bundle).store_ref(get_work()).end_cell());
+}
+(int,int,int,int,int,int) get_gas_pool() method_id {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ return (nonce,z,total,gross,refund,due);
+}
+int get_gas_operator() method_id {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state(); return pub;
+}
+() credit_pool() impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ throw_unless (101,z == 0); pool_save(pub,nonce,z,total + pool_contribution(),gross,refund,due,todo);
+}
+() mark_finalized() impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ if (z == 0) { pool_save(pub,nonce,1,total,gross,refund,due,todo); }
+}
+() pool_send(slice target,int amount,cell body,cell init) impure {
+ builder m = begin_cell().st(24,6).store_slice(target).sc(amount);
+ if (is_null(init)) { m = m.st(0,106).st(1,1); }
+ else { m = m.st(0,105).st(1,1).st(1,1).store_ref(init).st(1,1); }
+ send_raw(m.store_ref(body).end_cell(),1);
+}
+int all_archived() {
+ (int timeout,int next,int gc,int processed,int stage,int prev,cell luck,cell pend,cell ranked,cell groups,int epoch,int base) = work_state();
+ if (stage != 4) { return 0; }
+ int i = 0; while (i < gc) { 
+  (cell c,int found) = lookup(groups,16,i); throw_unless (102,found);
+  (int n,int cursor,int status,int deadline,int winner,int anchor,cell queue,cell pool,int parent,int published,int bag) = group_read(c);
+  if ((status == 2) & (bag == 0)) { return 0; } i += 1;
+ }
+ return -1;
+}
+;; Optional extra credited gas is recorded on the admitted member's own record.
+int member_credit(cell rec) {
+ slice m = begin_parse(rec); m~ld(256); m~ld(32); m~ld(64);
+ if (bits(m) == 0) { return pool_contribution(); }
+ throw_unless (101,bits(m) == 64); return m~ld(64);
+}
+() topup_pool(int key,int value) impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ throw_unless (105,(z < 2) & (value >= 200000000) & (value <= 100000000000));
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ (cell rec,int found) = lookup(members,256,key); throw_unless (105,found);
+ slice m = begin_parse(rec); int pk = m~ld(256); int seq = m~ld(32); int q = m~ld(64);
+ int credit = value - 50000000;
+ members = put(members,256,key,begin_cell().st(pk,256).st(seq,32).st(q,64).st(member_credit(rec) + credit,64).store_ref(m~load_ref()).end_cell());
+ save(id,starts,ends,count,vc,phase,cp,root,members,verified,code);
+ pool_save(pub,nonce,z,total + credit,gross,refund,due,todo);
+}
+;; Reimbursement schedule: bounded allowance for an actual successful
+;; permissionless transition, never chosen by sender. Principal is capped by
+;; credited contributions, and no existing frozen refund liability is spent.
+;; Amounts are provisional measured fee ceilings, not arbitrary payouts.
+int service_allowance(int op,int n) {
+ if (op == 7) { return 35000000; }
+ if (op == 8) { return 100000000; }
+ if (op == 32) { return 30000000; }
+ if (op == 20) { return 5000000 + n * 3500000; }
+ if (op == 18) { return 5000000 + n * 3000000; }
+ if (op == 15) { return 12000000; }
+ if ((op == 29) | (op == 30)) { return op == 29 ? 5000000 : 12000000; }
+ return 5000000;
+}
+int reimbursement(int total,int gross,int prior,int protected,int allowance) {
+ return min(allowance,min(max(0,total - gross),max(0,prior - protected)));
+}
+() return_pool_caller(slice caller,int keep,int kind) impure {
+ raw_reserve(keep,0);
+ cell tag = begin_cell().st(0x474c4746,32).st(kind,8).end_cell();
+ builder m = begin_cell().st(16,6).store_slice(caller).sc(0).st(0,106).st(1,1);
+ send_raw(m.store_ref(tag).end_cell(),128);
+}
+() reimburse_service(slice caller,int value,int op,int n,int upstream) impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ int prior = max(0,balance() - value);
+ ;; Receipts after closure can only return their inbound value, never re-open
+ ;; a liability or earn again. Reserve storage for long-lived archives.
+ int measured = compute_fee(0,gas_consumed() + 5000) + 1000000 + upstream;
+ int fee = z < 2 ? reimbursement(total,gross,prior,50000000,min(service_allowance(op,n),measured)) : 0;
+ pool_save(pub,nonce,z,total,gross + fee,refund,due,todo);
+ return_pool_caller(caller,max(0,prior - fee),op);
+}
+;; Caller-paid transit funds returned with a capped pool allowance on each
+;; actual seal or batch. Freeze principal only after reserving batch gas.
+() finish_pool(int kind,int value,slice caller) impure {
+ (int pub,int nonce,int z,int total,int gross,int refund,int due,cell todo) = pool_state();
+ (int id,int starts,int ends,int count,int vc,int phase,int cp,int root,cell members,cell verified,cell code) = state();
+ int prior = max(0,balance() - value);
+ if (kind == 3) {
+  throw_unless (105,z == 1);
+  int batch_budget = ((count + 7) / 8) * 12000000;
+  int fee = reimbursement(total,gross,prior,50000000 + batch_budget,min(service_allowance(29,0),compute_fee(0,gas_consumed() + 5000) + 1000000));
+  gross += fee;
+  int reserve = 50000000 + batch_budget;
+  refund = min(max(0,total - gross - batch_budget),max(0,prior - fee - reserve));
+  if (refund == 0) { pool_save(pub,nonce,3,total,gross,0,0,null()); }
+  else { pool_save(pub,nonce,2,total,gross,refund,refund,members); }
+  return_pool_caller(caller,max(0,prior - fee),29); return ();
+ }
+ throw_unless (105,(kind == 4) & (z == 2) & (count > 0));
+ throw_unless (106,balance() >= due + 60000000);
+ int initial_due = due; int paid = 0;
+ repeat (8) {
+  if (is_null(todo) == 0) {
+   (todo,int recipient,slice v,int found) = pop_int(todo,256);
+   (cell rec,int exists) = lookup(members,256,recipient); throw_unless (102,exists);
+   int pay = is_null(todo) ? due : refund * member_credit(rec) / total;
+   due -= pay;
+   if (pay > 0) {
+    paid += 1;
+    builder m = begin_cell().st(16,6).store_slice(std_address(recipient)).sc(pay).st(0,107);
+    send_raw(m.end_cell(),1);
+   }
+  }
+ }
+ int available = max(0,prior - (initial_due - due));
+ int fee = reimbursement(max(0,total - refund),gross,available,due + 50000000,min(service_allowance(30,0),compute_fee(0,gas_consumed() + 5000) + 1000000 + paid * 400000));
+ pool_save(pub,nonce,is_null(todo) ? 3 : 2,total,gross + fee,refund,due,todo);
+ return_pool_caller(caller,max(due + 50000000,available - fee),30);
+}
+;; V2 keyless economy overlay: no externally signed Keeper dispatch. All round
+;; progress uses ordinary funded internal messages. Pool refunds remain canonical.
+() recv_external(slice body) impure { throw(103); }

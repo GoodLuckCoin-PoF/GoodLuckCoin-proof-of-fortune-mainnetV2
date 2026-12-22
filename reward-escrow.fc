@@ -1,0 +1,80 @@
+;; Mainnet reward delivery: user-owned deterministic escrow. A notification
+;; proves receipt here, never a downstream transfer to the user's wallet.
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+slice begin_parse(cell c) asm "CTOS";
+builder begin_cell() asm "NEWC";
+cell end_cell(builder b) asm "ENDC";
+(slice,int) ld(slice s,int n) asm( -> 1 0) "LDUX";
+(slice,int) coins(slice s) asm( -> 1 0) "LDGRAMS";
+(slice,slice) addr(slice s) asm( -> 1 0) "LDMSGADDR";
+(slice,cell) lr(slice s) asm( -> 1 0) "LDREF";
+(slice,cell) ld_dict(slice s) asm( -> 1 0) "LDDICT";
+builder st(builder b,int n,int len) asm(n b len) "STUX";
+builder sc(builder b,int n) asm(b n) "STGRAMS";
+builder ss(builder b,slice s) asm(b s) "STSLICER";
+builder sr(builder b,cell c) asm(c b) "STREF";
+builder sd(builder b,cell c) asm(c b) "STDICT";
+int balance() asm "BALANCE" "FIRST";
+int max(int a,int b) asm "MAX";
+() raw_reserve(int amount,int mode) impure asm "RAWRESERVE";
+int bits(slice s) asm "SBITS";
+int refs(slice s) asm "SREFS";
+int eq(slice a,slice b) asm "SDEQ";
+int cell_hash(cell c) asm "HASHCU";
+slice my_address() asm "MYADDR";
+(cell,int) lookup(cell d,int len,int key) asm(key d len) "DICTUGETREF" "NULLSWAPIFNOT";
+cell put(cell d,int len,int key,cell v) asm(v key d len) "DICTUSETREF";
+() send_raw(cell msg,int mode) impure asm "SENDRAWMSG";
+() refund(slice owner,int value) impure {
+ raw_reserve(max(20000000,balance() - value),0);
+ send_raw(begin_cell().st(16,6).ss(owner).sc(0).st(0,107).end_cell(),130);
+}
+slice std(int k) { return begin_parse(begin_cell().st(4,3).st(0,8).st(k,256).end_cell()); }
+() send(slice target,int amount,cell body) impure {
+ send_raw(begin_cell().st(24,6).ss(target).sc(amount).st(0,106).st(1,1).sr(body).end_cell(),1);
+}
+slice wallet_of(slice owner,slice master,cell code) {
+ cell data = begin_cell().sc(0).ss(owner).ss(master).sr(code).end_cell();
+ return std(cell_hash(begin_cell().st(0,1).st(0,1).st(1,1).sr(code).st(1,1).sr(data).st(0,1).end_cell()));
+}
+() forward(slice wallet,slice owner,int q,int amount) impure {
+ send(wallet,230000000,begin_cell().st(0x0f8a7ea5,32).st(q,64).sc(amount).ss(owner).ss(owner).st(0,1).sc(1).st(0,1).end_cell());
+}
+() ack(slice vault,int q,int amount) impure {
+ send(vault,70000000,begin_cell().st(0x474c5803,32).st(q,64).st(amount,120).end_cell());
+}
+() recv_internal(int value,cell full,slice body) impure {
+ slice h = begin_parse(full); int flags = h~ld(4); slice caller = h~addr();
+ if ((flags  &  1)  |  (bits(body) < 32)) { return (); }
+ slice d = begin_parse(get_data()); slice vault = d~addr(); slice owner = d~addr(); slice master = d~addr(); cell wc = d~lr(); cell receipts = d~ld_dict();
+ slice wallet = wallet_of(my_address(),master,wc); int op = body~ld(32);
+ if(op == 0x474c5801) {
+  int q = body~ld(64); throw_unless(401,eq(caller,vault) & (value >= 900000000) & (bits(body) == 0) & (refs(body) == 0));
+  send(vault,790000000,begin_cell().st(0x474c5802,32).st(q,64).end_cell()); refund(owner,value); return ();
+ }
+ if(op == 0x7362d09c) {
+  int q = body~ld(64); int amount = body~coins(); slice sender = body~addr();
+  if ((~ eq(caller,wallet))  |  (~ eq(sender,vault))  |  (amount <= 0)) { return (); }
+  (cell old,int found) = lookup(receipts,64,q); if(found) { return (); }
+  receipts = put(receipts,64,q,begin_cell().st(amount,120).end_cell());
+  set_data(begin_cell().ss(vault).ss(owner).ss(master).sr(wc).sd(receipts).end_cell());
+  ;; Credit in escrow is final evidence; user's direct wallet delivery is a
+  ;; distinct transfer. If it fails, funds stay in this user-owned wallet.
+  if(value >= 350000000) { ack(vault,q,amount); forward(wallet,owner,q,amount); refund(owner,value); }
+  return ();
+ }
+ if(op == 0x474c5804) {
+  int amount = body~ld(120); int q = body~ld(64);
+  throw_unless(402,eq(caller,owner) & (value >= 300000000) & (amount > 0) & (bits(body) == 0) & (refs(body) == 0));
+  forward(wallet,owner,q,amount); refund(owner,value); return ();
+ }
+ if(op == 0x474c5805) {
+  int q = body~ld(64); throw_unless(402,(value >= 100000000) & (bits(body) == 0) & (refs(body) == 0));
+  (cell c,int found) = lookup(receipts,64,q); throw_unless(403,found); slice x = begin_parse(c); ack(vault,q,x~ld(120)); refund(caller,value); return ();
+ }
+}
+int get_receipt(int q) method_id {
+ slice d = begin_parse(get_data()); d~addr(); d~addr(); d~addr(); d~lr(); cell receipts = d~ld_dict();
+ (cell c,int found) = lookup(receipts,64,q); if(~ found) { return 0; } slice x = begin_parse(c); return x~ld(120);
+}

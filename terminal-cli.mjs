@@ -1,0 +1,18 @@
+import {Address} from '@ton/core';
+import {readFileSync} from 'node:fs';
+import {buildCandidate,MASTER_HASH} from './candidate-release.mjs';
+import {assertCanonicalLive} from './canonical-live.mjs';
+import {createStage2Rpc} from './base/server/stage2-rpc.mjs';
+import {restoreToDirectory} from './restore.mjs';
+import {createTerminalService} from './terminal-sdk.mjs';
+const pin=JSON.parse(readFileSync(new URL('./candidate.json',import.meta.url)));
+if(JSON.stringify(pin)!==JSON.stringify(await buildCandidate()))throw Error('Release mismatch');
+const vault=Address.parse(pin.vault),rpc=createStage2Rpc();
+await assertCanonicalLive(rpc,pin);
+const service=createTerminalService({rpc,art:pin.art,vault});
+const [cmd,arg]=process.argv.slice(2);
+let result;
+if(cmd==='restore'&&arg)result=await restoreToDirectory({rpc,art:pin.art,vault,destination:arg});
+else if(cmd==='next'&&/^\d+$/.test(arg))result=await service.next(Number(arg));
+else throw Error('Use restore NEW_DIRECTORY or next ROUND');
+console.log(JSON.stringify(result,(_,v)=>typeof v==='bigint'?v.toString():v,2));
